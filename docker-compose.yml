@@ -1,0 +1,418 @@
+#version: '3.8'
+
+networks:
+  microservices:
+    driver: bridge
+
+volumes:
+  gateway_db_data:
+  user_db_data:
+  product_db_data:
+  order_db_data:
+  redis_data:
+  rabbitmq_data:
+  elasticsearch_data:
+
+services:
+  # ============================================
+  # API Gateway
+  # ============================================
+  gateway:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      args:
+        XDEBUG_ENABLED: "true"
+        SERVICE_NAME: gateway
+    container_name: gateway
+    restart: unless-stopped
+    working_dir: /var/www/gateway
+    volumes:
+      - ./gateway:/var/www/gateway:cached
+    networks:
+      - microservices
+    depends_on:
+      - redis
+      - rabbitmq
+    environment:
+      APP_ENV: dev
+      APP_SECRET: gateway-secret-change-me
+      DATABASE_URL: postgresql://user:password@gateway_db:5432/gateway_db?serverVersion=16&charset=utf8
+      REDIS_URL: redis://redis:6379
+      JWT_PUBLIC_KEY: /var/www/gateway/config/jwt/public.pem
+      USER_SERVICE_URL: http://user_service_nginx
+      PRODUCT_SERVICE_URL: http://product_service_nginx
+      ORDER_SERVICE_URL: http://order_service_nginx
+      XDEBUG_MODE: debug
+      XDEBUG_CONFIG: client_host=host.docker.internal
+      PHP_IDE_CONFIG: serverName=gateway
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  gateway_nginx:
+    build:
+      context: .
+      dockerfile: docker/nginx/Dockerfile
+    container_name: gateway_nginx
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - ./gateway:/var/www/gateway:cached
+      - ./docker/nginx/gateway.conf:/etc/nginx/conf.d/gateway.conf:ro
+    networks:
+      - microservices
+    depends_on:
+      - gateway
+    command: ['nginx', '-g', 'daemon off;']
+
+  gateway_db:
+    image: postgres:16-alpine
+    container_name: gateway_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gateway_db
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - gateway_db_data:/var/lib/postgresql/data
+    networks:
+      - microservices
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d gateway_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================
+  # User Service (JWT Authentication)
+  # ============================================
+  user_service:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      args:
+        XDEBUG_ENABLED: "true"
+        SERVICE_NAME: services/user-service
+    container_name: user_service
+    restart: unless-stopped
+    working_dir: /var/www/services/user-service
+    volumes:
+      - ./services/user-service:/var/www/services/user-service:cached
+    networks:
+      - microservices
+    depends_on:
+      user_db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      APP_ENV: dev
+      APP_SECRET: user-service-secret-change-me
+      DATABASE_URL: postgresql://user:password@user_db:5432/user_db?serverVersion=16&charset=utf8
+      REDIS_URL: redis://redis:6379
+      MESSENGER_TRANSPORT_DSN: amqp://guest:guest@rabbitmq:5672/%2f/messages
+      JWT_SECRET_KEY: /var/www/services/user-service/config/jwt/private.pem
+      JWT_PUBLIC_KEY: /var/www/services/user-service/config/jwt/public.pem
+      JWT_PASSPHRASE: your-passphrase-change-me
+      JWT_TTL: 3600
+      PHP_IDE_CONFIG: serverName=user-service
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  user_service_nginx:
+    image: nginx:alpine
+    container_name: user_service_nginx
+    restart: unless-stopped
+    ports:
+      - "8085:80"
+    volumes:
+      - ./services/user-service:/var/www/services/user-service:cached
+      - ./docker/nginx/user-service.conf:/etc/nginx/conf.d/user-service.conf:ro
+    networks:
+      - microservices
+    depends_on:
+      - user_service
+    command: [nginx-debug, '-g', 'daemon off;']
+
+  user_db:
+    image: postgres:16-alpine
+    container_name: user_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: user_db
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - ./docker/data/user:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - microservices
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d user_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================
+  # Product Service (with Elasticsearch)
+  # ============================================
+  product_service:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      args:
+        XDEBUG_ENABLED: "true"
+        SERVICE_NAME: services/product-service
+    container_name: product_service
+    restart: unless-stopped
+    working_dir: /var/www/services/product-service
+    volumes:
+      - ./services/product-service:/var/www/services/product-service:cached
+    networks:
+      - microservices
+    depends_on:
+      product_db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      APP_ENV: dev
+      APP_SECRET: product-service-secret-change-me
+      DATABASE_URL: postgresql://user:password@product_db:5432/product_db?serverVersion=16&charset=utf8
+      REDIS_URL: redis://redis:6379
+      MESSENGER_TRANSPORT_DSN: amqp://guest:guest@rabbitmq:5672/%2f/messages
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      USER_SERVICE_URL: http://user_service_nginx
+      PHP_IDE_CONFIG: serverName=product-service
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  product_service_nginx:
+    image: nginx:alpine
+    container_name: product_service_nginx
+    restart: unless-stopped
+    ports:
+      - "8082:80"
+    volumes:
+      - ./services/product-service:/var/www/services/product-service:cached
+      - ./docker/nginx/product-service.conf:/etc/nginx/conf.d/product-service.conf:ro
+    networks:
+      - microservices
+    depends_on:
+      - product_service
+    command: [nginx-debug, '-g', 'daemon off;']
+
+  product_db:
+    image: postgres:16-alpine
+    container_name: product_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: product_db
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - product_db_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    networks:
+      - microservices
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d product_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================
+  # Order Service
+  # ============================================
+  order_service:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      args:
+        XDEBUG_ENABLED: "true"
+        SERVICE_NAME: services/order-service
+    container_name: order_service
+    restart: unless-stopped
+    working_dir: /var/www/services/order-service
+    volumes:
+      - ./services/order-service:/var/www/services/order-service:cached
+    networks:
+      - microservices
+    depends_on:
+      order_db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      APP_ENV: dev
+      APP_SECRET: order-service-secret-change-me
+      DATABASE_URL: postgresql://user:password@order_db:5432/order_db?serverVersion=16&charset=utf8
+      REDIS_URL: redis://redis:6379
+      MESSENGER_TRANSPORT_DSN: amqp://guest:guest@rabbitmq:5672/%2f/messages
+      USER_SERVICE_URL: http://user_service_nginx
+      PRODUCT_SERVICE_URL: http://product_service_nginx
+      PHP_IDE_CONFIG: serverName=order-service
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  order_service_nginx:
+    image: nginx:alpine
+    container_name: order_service_nginx
+    restart: unless-stopped
+    ports:
+      - "8083:80"
+    volumes:
+      - ./services/order-service:/var/www/services/order-service:cached
+      - ./docker/nginx/order-service.conf:/etc/nginx/conf.d/order-service.conf:ro
+    networks:
+      - microservices
+    depends_on:
+      - order_service
+    command: [nginx-debug, '-g', 'daemon off;']
+
+  order_db:
+    image: postgres:16-alpine
+    container_name: order_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: order_db
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - order_db_data:/var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+    networks:
+      - microservices
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d order_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ============================================
+  # Redis (Shared Cache & Sessions)
+  # ============================================
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ""
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - microservices
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ============================================
+  # RabbitMQ (Message Broker)
+  # ============================================
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: rabbitmq
+    restart: unless-stopped
+    hostname: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+      RABBITMQ_DEFAULT_VHOST: /
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - microservices
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ============================================
+  # Elasticsearch (Search Engine)
+  # ============================================
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    container_name: elasticsearch
+    restart: unless-stopped
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    environment:
+      - node.name=elasticsearch
+      - cluster.name=docker-cluster
+      - discovery.type=single-node
+      - bootstrap.memory_lock=true
+      - xpack.security.enabled=false
+      - xpack.security.enrollment.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      - microservices
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ============================================
+  # Adminer (Database Management UI)
+  # ============================================
+  adminer:
+    image: adminer:latest
+    container_name: adminer
+    restart: unless-stopped
+    ports:
+      - "8090:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: user_db
+      ADMINER_DESIGN: nette
+    networks:
+      - microservices
+    depends_on:
+      - user_db
+      - product_db
+      - order_db
+
+  # ============================================
+  # Mailhog (Email Testing - Optional)
+  # ============================================
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: mailhog
+    restart: unless-stopped
+    ports:
+      - "1025:1025"  # SMTP
+      - "8025:8025"  # Web UI
+    networks:
+      - microservices

@@ -1,0 +1,48 @@
+# docker-compose.override.yml
+# Этот файл автоматически применяется поверх docker-compose.yml
+# Используется для разработки с дополнительными инструментами
+
+#version: '3.8'
+
+services:
+  # Добавляем дополнительные переменные для разработки
+  gateway:
+    environment:
+      XDEBUG_MODE: debug
+      XDEBUG_CONFIG: client_host=host.docker.internal
+      APP_DEBUG: 1
+    # Открываем порт для Xdebug
+    #ports:
+      #- "9003:9003"
+
+  user_service:
+    environment:
+      XDEBUG_MODE: debug
+      XDEBUG_CONFIG: client_host=host.docker.internal
+      APP_DEBUG: 1
+
+  product_service:
+    environment:
+      XDEBUG_MODE: debug
+      XDEBUG_CONFIG: client_host=host.docker.internal
+      APP_DEBUG: 1
+
+  order_service:
+    environment:
+      XDEBUG_MODE: debug
+      XDEBUG_CONFIG: client_host=host.docker.internal
+      APP_DEBUG: 1
+
+  # Redis Commander - GUI для Redis
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: redis-commander
+    restart: unless-stopped
+    environment:
+      REDIS_HOSTS: local:redis:6379
+    ports:
+      - "8081:8081"
+    networks:
+      - microservices
+    depends_on:
+      - redis
